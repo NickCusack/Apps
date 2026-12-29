@@ -1,0 +1,31 @@
+workflows:
+  photoswipe-ios:
+    name: PhotoSwipe TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    integrations:
+      app_store_connect: PhotoSwipe
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: Com.Cusack.photoswipe
+      xcode: latest
+    scripts:
+      - name: Locate project and configure signing
+        script: |
+          set -e
+          PROJECT=$(find . -name SwipeClean.xcodeproj -type d | head -n 1)
+          test -n "$PROJECT" || { echo 'SwipeClean.xcodeproj not found. Upload extracted source files.'; exit 1; }
+          sed -i '' -E 's/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = Com.Cusack.photoswipe;/g' "$PROJECT/project.pbxproj"
+          echo "XCODE_PROJECT=$PROJECT" >> "$CM_ENV"
+          xcode-project use-profiles
+      - name: Build IPA
+        script: |
+          xcode-project build-ipa --project "$XCODE_PROJECT" --scheme SwipeClean
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: false
