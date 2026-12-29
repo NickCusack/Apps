@@ -111,7 +111,7 @@ enum LocalScan {
     // The worker runs outside the main actor. Keep a bounded chronological
     // window of Vision prints instead of comparing every pair in the library.
     static func run(_ assets: [PHAsset], filter: MediaFilter,
-                    progress: @escaping @MainActor (Int) -> Void) async -> ScanResult {
+                    progress: @escaping @MainActor (Int, ScanResult) -> Void) async -> ScanResult {
         var result = ScanResult()
         var fingerprints = [Data: String]()
         var recent = [(String, VNFeaturePrintObservation)]()
@@ -173,8 +173,8 @@ enum LocalScan {
                     } catch { result.skipped += 1 }
                 }
             }
-            if Date().timeIntervalSince(lastUpdate) > 0.25 {
-                await progress(index + 1)
+            if Date().timeIntervalSince(lastUpdate) > 0.75 {
+                await progress(index + 1, result)
                 lastUpdate = Date()
             }
         }

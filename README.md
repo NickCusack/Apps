@@ -2,9 +2,9 @@
 
 ## New in 2.0
 
-- Scroll the strip and tap any thumbnail to browse without a decision. Resume skips reviewed items. Videos autoplay muted with native playback controls.
+- Scroll the strip to preview the centered thumbnail, or tap one to jump there. Browsing leaves decisions unchanged. Resume skips reviewed items. Pinch a photo with two fingers to zoom and drag to pan. Pinch back to fit to resume swiping. Videos autoplay muted with native playback controls.
 - Tap the grid to compare nearby photos or scan matches. Choose the best shots and tap Keep. Everything else stays untouched.
-- Choose a smart filter and tap Scan. Similar photos compares Vision feature prints against the previous 40 available images in date order. Exact duplicates requires matching SHA-256 hashes for every Photos resource. Large files starts at 50 MB.
+- Choose a smart filter to scan automatically. Browse matches as they appear. Cancel keeps partial results. Restart runs the scan again. Similar photos compares Vision feature prints against the previous 40 available images in date order. Exact duplicates requires matching SHA-256 hashes for every Photos resource. Large files starts at 50 MB.
 - One OCR scan fills Notes, Documents, Receipts, Whiteboards and All readable text. Vision labels and text patterns are approximate. Review results before making decisions. Scan results stay in memory until the library changes or the app closes. Scans skip unavailable cloud resources. Reading every local resource can take time.
 - Tap the chart for pending estimates, confirmed session and lifetime totals, and history. Sessions continue until you start another. Lifetime totals start with version 2.0. Estimates sum available resource bytes and exclude unknown sizes. They do not measure device space recovered.
 

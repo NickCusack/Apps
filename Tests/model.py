@@ -66,3 +66,74 @@ with TemporaryDirectory() as work:
     source = Path(work, 'model.swift')
     source.write_text(t)
     subprocess.run(['swift', '-module-cache-path', work, str(source)], check=True)
+
+# Exercise the production scan lifecycle with a controlled asynchronous worker.
+scan = 'import Foundation\n' + part('enum MediaFilter', 'enum ReviewOrder')
+scan += i[i.index('struct ScanResult'):i.index('enum LocalScan')]
+scan += '''
+enum LocalScan {
+    static func run(_ assets: [Int], filter: MediaFilter,
+                    progress: @escaping @MainActor (Int, ScanResult) -> Void) async -> ScanResult {
+        var result = ScanResult()
+        result.pair("a", "b")
+        result.textMatches[.notes] = ["a"]
+        result.textMatches[.receipts] = ["b"]
+        await progress(1, result)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        result.pair("b", "c")
+        return result
+    }
+}
+
+@MainActor final class ScanModel {
+    var allAssets = [1, 2]
+    var filter = MediaFilter.all
+    var scanTask: Task<Void, Never>?
+    var loaded = true, loading = false, hasAccess = true, scanCancelled = false
+    var scanProgress: Double?
+    var scanNote = ""
+    var results = [MediaFilter: ScanResult]()
+    var completed = Set<MediaFilter>()
+    var sizes = [String: Int64]()
+    var restoring = false
+    func persist() {}
+    func rebuild(preserveShuffle: Bool, preserveSelection: Bool = false) {}
+    func select(_ next: MediaFilter) {
+        let old = filter
+        filter = next
+        settingsChanged(previous: old)
+    }
+'''
+scan += part('    func cancelScan()', '    var total:') + part('    private func settingsChanged', '    func reshuffle')
+scan += '''
+}
+@main struct Checks {
+    @MainActor static func main() async {
+        let model = ScanModel()
+        model.select(.similar)
+        assert(model.scanProgress == 0)
+        while model.scanProgress == 0 { await Task.yield() }
+        assert(model.results[.similar]?.matches.count == 2)
+        model.cancelScan()
+        assert(model.scanCancelled && model.completed.isEmpty)
+        model.select(.notes)
+        model.select(.receipts)
+        await model.scanTask?.value
+        assert(model.results[.notes]?.matches == ["a"])
+        assert(model.results[.receipts]?.matches == ["b"])
+        model.select(.notes)
+        assert(model.scanTask == nil)
+        model.select(.similar)
+        await model.scanTask?.value
+        assert(model.results[.similar]?.matches.count == 3)
+        assert(model.scanProgress == nil)
+        print("Auto-start, partial matches, cancellation, shared OCR, caching and completion passed")
+    }
+}
+'''
+with TemporaryDirectory() as work:
+    source = Path(work, 'scan.swift')
+    source.write_text(scan)
+    binary = Path(work, 'scan')
+    subprocess.run(['swiftc', '-parse-as-library', '-module-cache-path', work, str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
