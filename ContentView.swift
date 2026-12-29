@@ -9,7 +9,8 @@ struct ContentView: View {
     @State private var showQueue = false
     @State private var confirmReset = false
     @State private var drag: CGSize = .zero
-    @State private var showVideo = false
+    @State private var showStats = false
+    @State private var showCompare = false
 
     var body: some View {
         NavigationStack {
@@ -26,6 +27,10 @@ struct ContentView: View {
                             .accessibilityLabel("Filters")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
+                        Button { showStats = true } label: { Image(systemName: "chart.bar.fill") }
+                            .accessibilityLabel("Storage and sessions")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button { showQueue = true } label: {
                             Label("\(library.pendingIDs.count)", systemImage: "trash")
                                 .foregroundStyle(.red)
@@ -33,6 +38,8 @@ struct ContentView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showStats) { StatsView(library: library) }
+            .sheet(isPresented: $showCompare) { ComparisonView(library: library) }
             .sheet(isPresented: $showFilters) { FilterView(library: library, confirmReset: $confirmReset) }
             .sheet(isPresented: $showQueue) { QueueView(library: library) }
             .alert("SwipeClean", isPresented: Binding(get: { library.notice != nil && !showQueue }, set: { if !$0 { library.notice = nil } })) {
@@ -58,7 +65,7 @@ struct ContentView: View {
     }
 
     private var reviewScreen: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 7) {
             if library.authorization == .limited {
                 Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -77,6 +84,8 @@ struct ContentView: View {
                     }.font(.subheadline)
                 }.buttonStyle(.bordered)
                 Spacer()
+                Button { showCompare = true } label: { Image(systemName: "square.grid.2x2") }
+                    .accessibilityLabel("Compare photos").disabled(library.current == nil)
                 Button { library.reshuffle() } label: {
                     Image(systemName: "shuffle").foregroundStyle(library.order == .shuffle ? Color.accentColor : Color.secondary)
                 }.buttonStyle(.bordered).accessibilityLabel("Shuffle photos")
@@ -88,14 +97,37 @@ struct ContentView: View {
             }.font(.caption).foregroundStyle(.secondary)
             ProgressView(value: Double(library.reviewedInDeck), total: Double(max(1, library.total)))
 
+            if library.filter.needsScan {
+                HStack {
+                    if let progress = library.scanProgress {
+                        ProgressView(value: progress)
+                        Text(progress, format: .percent.precision(.fractionLength(0)))
+                        Button("Cancel") { library.cancelScan() }
+                    } else {
+                        Text(library.scanNote.isEmpty ? "Analyze local media on this iPhone" : library.scanNote)
+                        Spacer()
+                        Button("Scan") { library.scan() }
+                    }
+                }.font(.caption)
+            }
             if let asset = library.current {
                 photoCard(asset)
-                HStack(spacing: 20) {
-                    actionButton("Delete", icon: "xmark", color: .red) { library.decide(.delete, assetID: asset.localIdentifier) }
-                    actionButton("Undo", icon: "arrow.uturn.backward", color: .orange) { library.undo() }
-                        .disabled(library.history.isEmpty || library.deleting)
-                    actionButton("Keep", icon: "checkmark", color: .green) { library.decide(.keep, assetID: asset.localIdentifier) }
-                }.padding(.vertical, 4)
+                    .id(asset.localIdentifier)
+                Filmstrip(library: library)
+                if let choice = library.reviewed[asset.localIdentifier] {
+                    HStack {
+                        Text(choice == .keep ? "Kept" : "Queued for deletion")
+                        Button("Undo decision") { library.restore(asset.localIdentifier) }
+                        Button("Resume") { library.resumeReview() }
+                    }.font(.footnote).frame(height: 64)
+                } else {
+                    HStack(spacing: 20) {
+                        actionButton("Delete", icon: "xmark", color: .red) { library.decide(.delete, assetID: asset.localIdentifier) }
+                        actionButton("Undo", icon: "arrow.uturn.backward", color: .orange) { library.undo() }
+                            .disabled(library.history.isEmpty || library.deleting)
+                        actionButton("Keep", icon: "checkmark", color: .green) { library.decide(.keep, assetID: asset.localIdentifier) }
+                    }
+                }
             } else {
                 Spacer()
                 Image(systemName: library.total == 0 ? "photo.stack" : "checkmark.circle")
@@ -103,6 +135,7 @@ struct ContentView: View {
                 Text(library.total == 0 ? "No matching photos" : "You're all caught up").font(.title2.bold())
                 Text(library.total == 0 ? "Try changing your filters." : "Change filters or review your deletion queue.")
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if !library.deck.isEmpty { Filmstrip(library: library) }
                 Button("Change filters") { showFilters = true }.buttonStyle(.bordered)
                 Button("Undo last swipe") { library.undo() }.disabled(library.history.isEmpty || library.deleting)
                 Spacer()
@@ -112,7 +145,7 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button { showQueue = true } label: {
-                    Label("Review \(library.pendingIDs.count) deletions", systemImage: "trash")
+                    Label("Review \(library.pendingIDs.count) · ≈ \(mediaSize(library.pendingBytes))", systemImage: "trash")
                         .fontWeight(.semibold)
                 }.foregroundStyle(.red)
             }.font(.footnote).padding(.vertical, 8)
@@ -123,33 +156,21 @@ struct ContentView: View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 22).fill(Color(uiColor: .secondarySystemBackground))
-                AssetImage(asset: asset, target: CGSize(width: min(1800, geo.size.width * 3), height: min(2200, geo.size.height * 3)), mode: .fit)
-                    .id(asset.localIdentifier)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                VStack {
-                    HStack {
-                        if asset.mediaType == .video {
-                            Label(duration(asset.duration), systemImage: "video.fill")
-                        } else if asset.mediaSubtypes.contains(.photoLive) {
-                            Label("LIVE", systemImage: "livephoto")
-                        }
-                        Spacer()
-                        if asset.isFavorite { Image(systemName: "heart.fill").foregroundStyle(.pink) }
-                    }.font(.caption.bold()).padding(12)
-                    Spacer()
+                VStack(spacing: 0) {
                     if asset.mediaType == .video {
-                        Button { showVideo = true } label: {
-                            Image(systemName: "play.circle.fill").font(.system(size: 56)).foregroundStyle(.white)
-                                .shadow(radius: 6)
-                        }.accessibilityLabel("Play video")
-                        Spacer()
+                        VideoPreview(asset: asset)
+                    } else {
+                        AssetImage(asset: asset, target: CGSize(width: min(1800, geo.size.width * 3),
+                                   height: min(2200, geo.size.height * 3)), mode: .fit)
                     }
                     HStack {
+                        if asset.isFavorite { Image(systemName: "heart.fill").foregroundStyle(.pink) }
+                        if asset.mediaSubtypes.contains(.photoLive) { Image(systemName: "livephoto") }
                         Text(asset.creationDate?.formatted(date: .abbreviated, time: .omitted) ?? "Unknown date")
                         Spacer()
-                        Text("\(asset.pixelWidth) × \(asset.pixelHeight)")
-                    }.font(.caption.weight(.medium)).padding(12).background(.ultraThinMaterial)
-                }
+                        SizeLabel(asset: asset, library: library)
+                    }.font(.caption.weight(.medium)).padding(10).background(.ultraThinMaterial)
+                }.frame(width: geo.size.width, height: geo.size.height)
                 if abs(drag.width) > 25 {
                     Text(drag.width > 0 ? "KEEP" : "DELETE")
                         .font(.title.bold()).foregroundStyle(drag.width > 0 ? Color.green : Color.red)
@@ -163,24 +184,30 @@ struct ContentView: View {
             .offset(x: drag.width, y: drag.height * 0.15)
             .rotationEffect(.degrees(Double(drag.width / 24)))
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 18)
-                .onChanged { value in if !library.deleting { drag = value.translation } }
+            .simultaneousGesture(DragGesture(minimumDistance: 18)
+                .onChanged { value in if canSwipe(value.startLocation, asset, geo.size.height) { drag = value.translation } }
                 .onEnded { value in
                     let x = value.translation.width
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) { drag = .zero }
-                    if abs(x) > max(75, geo.size.width * 0.22) {
+                    if canSwipe(value.startLocation, asset, geo.size.height), abs(x) > max(75, geo.size.width * 0.22) {
                         library.decide(x > 0 ? .keep : .delete, assetID: asset.localIdentifier)
                     }
                 })
-            .sheet(isPresented: $showVideo) { VideoPreview(asset: asset) }
-        }.frame(minHeight: 200)
+
+        }.frame(minHeight: 110)
+    }
+
+    private func canSwipe(_ point: CGPoint, _ asset: PHAsset, _ height: CGFloat) -> Bool {
+        guard !library.deleting, library.reviewed[asset.localIdentifier] == nil else { return false }
+        // Leave the native video scrubber and volume controls to AVKit.
+        return asset.mediaType != .video || (point.y > 54 && point.y < height - 110)
     }
 
     private func actionButton(_ title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 24, weight: .semibold))
-                    .frame(width: 60, height: 60).background(color.opacity(0.12), in: Circle())
+                    .frame(width: 48, height: 48).background(color.opacity(0.12), in: Circle())
                 Text(title).font(.caption.weight(.semibold))
             }.foregroundStyle(color).frame(maxWidth: .infinity)
         }.buttonStyle(.plain).disabled(library.deleting)
@@ -205,6 +232,17 @@ struct FilterView: View {
                             ForEach(library.albums) { Text($0.name).tag(Optional($0.id)) }
                         }
                     }
+                }
+                if library.filter.needsScan {
+                    Section("On-device scan") {
+                        Text("Tap Scan after closing filters. Scans use locally available media across your library. Date filters narrow the results. Unavailable iCloud content may be skipped.")
+                        switch library.filter {
+                        case .similar: Text("Vision compares nearby shots in date order. Check suggested matches before deciding.")
+                        case .text, .notes, .documents, .receipts, .boards: Text("One scan fills all text filters. Vision labels and text patterns suggest categories. Try All readable text for missed items.")
+                        case .large: Text("Includes files of 50 MB or more.")
+                        default: Text("Exact matches require identical resource bytes. Scanning large videos can take time.")
+                        }
+                    }.font(.footnote)
                 }
                 Section("Date taken") {
                     Picker("Year", selection: $library.year) {
@@ -261,6 +299,7 @@ struct QueueView: View {
                                         Text(asset.mediaType == .video ? "Video · \(duration(asset.duration))" : "Photo").font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                    SizeLabel(asset: asset, library: library).font(.caption)
                                     Button("Undo") { library.restore(asset.localIdentifier) }.buttonStyle(.bordered)
                                 }
                             }
@@ -277,6 +316,7 @@ struct QueueView: View {
                         }
                     }.disabled(library.deleting)
                     VStack(spacing: 8) {
+                        Estimate(library: library)
                         Text("Items move to Recently Deleted in Apple Photos. After confirming, recover them there, not with this app's Undo button.")
                             .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                         Button(role: .destructive) { confirmAction = .delete; showConfirmation = true } label: {
@@ -338,7 +378,7 @@ struct AssetImage: View {
             } else { ProgressView() }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .onAppear { load() }
-            .onDisappear { cancel() }
+            .onDisappear { cancel(); image = nil }
     }
 
     private func cancel() {
@@ -368,20 +408,26 @@ struct AssetImage: View {
 
 struct VideoPreview: View {
     let asset: PHAsset
-    @Environment(\.dismiss) private var dismiss
+    @State private var muted = true
     @State private var player: AVPlayer?
     @State private var failed = false
     @State private var request: PHImageRequestID?
     @State private var token = UUID()
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let player { VideoPlayer(player: player).onAppear { player.play() } }
-                else if failed { ContentUnavailableView("Video unavailable", systemImage: "icloud.slash", description: Text("Check your connection and try again.")) }
-                else { ProgressView("Loading video…") }
-            }.navigationTitle("Video").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        ZStack(alignment: .topTrailing) {
+            if let player {
+                VideoPlayer(player: player)
+                Button {
+                    muted.toggle()
+                    player.isMuted = muted
+                } label: {
+                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .frame(width: 44, height: 44).background(.regularMaterial, in: Circle())
+                }.padding(8).accessibilityLabel(muted ? "Unmute" : "Mute")
+            } else if failed {
+                ContentUnavailableView("Video unavailable", systemImage: "icloud.slash")
+            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         }.onAppear {
             let currentToken = token
             let options = PHVideoRequestOptions()
@@ -389,13 +435,160 @@ struct VideoPreview: View {
             request = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
                 DispatchQueue.main.async {
                     guard token == currentToken else { return }
-                    if let item { player = AVPlayer(playerItem: item) } else { failed = true }
+                    if let item {
+                        let inline = AVPlayer(playerItem: item)
+                        inline.isMuted = muted
+                        player = inline
+                        inline.play()
+                    } else { failed = true }
                 }
             }
         }.onDisappear {
             token = UUID()
             player?.pause()
             if let request { PHImageManager.default().cancelImageRequest(request) }
+        }
+    }
+}
+
+private struct SizeLabel: View {
+    let asset: PHAsset
+    @ObservedObject var library: LibraryModel
+
+    var body: some View {
+        let id = asset.localIdentifier
+        Text(library.sizes[id].map(mediaSize) ?? (library.unavailable.contains(id) ? "Size unavailable" : "Sizing…"))
+            .monospacedDigit()
+            .task(id: ObjectIdentifier(asset)) { await library.readSize(asset) }
+    }
+}
+
+private struct Filmstrip: View {
+    @ObservedObject var library: LibraryModel
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 4) {
+                    ForEach(library.deck.indices, id: \.self) { index in
+                        let item = library.deck[index]
+                        let selected = index == library.cursor
+                        Button { library.browse(index) } label: {
+                            AssetImage(asset: item, target: CGSize(width: 120, height: 150), mode: .fill)
+                                .id(item.localIdentifier)
+                                .frame(width: 39, height: 50)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, lineWidth: 3)
+                                    }
+                                }
+                                .overlay(alignment: .bottomTrailing) {
+                                    if let choice = library.reviewed[item.localIdentifier] {
+                                        Image(systemName: choice == .keep ? "checkmark.circle.fill" : "trash.circle.fill")
+                                            .foregroundStyle(.white, choice == .keep ? Color.green : Color.red)
+                                    }
+                                }
+                        }.buttonStyle(.plain)
+                        .accessibilityLabel("Browse item \(index + 1)")
+                    }
+                }
+            }.scrollIndicators(.hidden).frame(height: 52)
+            .onChange(of: library.cursor, initial: true) { _, index in
+                proxy.scrollTo(min(index, library.deck.count - 1), anchor: .center)
+            }
+        }
+    }
+}
+
+private struct ComparisonView: View {
+    @ObservedObject var library: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var picks = Set<String>()
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text("Select the best shots to keep. Unselected items stay unchanged.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                    ForEach(library.comparison, id: \.localIdentifier) { asset in
+                        let id = asset.localIdentifier
+                        Button {
+                            if !picks.insert(id).inserted { picks.remove(id) }
+                        } label: {
+                            VStack {
+                                AssetImage(asset: asset, target: CGSize(width: 750, height: 900), mode: .fit)
+                                    .frame(height: 210)
+                                    .background(Color(uiColor: .secondarySystemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                HStack {
+                                    if let choice = library.reviewed[id] {
+                                        Text(choice == .keep ? "Kept" : "Queued")
+                                    } else {
+                                        Image(systemName: picks.contains(id) ? "checkmark.circle.fill" : "circle")
+                                    }
+                                    SizeLabel(asset: asset, library: library)
+                                }.font(.caption)
+                            }
+                        }.disabled(library.reviewed[id] != nil)
+                    }
+                }
+            }.padding(.horizontal)
+            .navigationTitle("Compare").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Keep \(picks.count)") { library.keepSelected(picks); dismiss() }
+                        .disabled(picks.isEmpty || library.deleting)
+                }
+            }
+        }
+    }
+}
+
+private struct Estimate: View {
+    @ObservedObject var library: LibraryModel
+    var body: some View {
+        let missing = library.pendingIDs.filter { library.sizes[$0] == nil }.count
+        Text("\(library.pendingIDs.count) pending · ≈ \(mediaSize(library.pendingBytes))" +
+             (missing > 0 ? " · \(missing) unsized" : ""))
+            .font(.subheadline.weight(.medium))
+    }
+}
+
+private struct StatsView: View {
+    @ObservedObject var library: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Estimated savings") { Estimate(library: library) }
+                Section("Current session") {
+                    if let current = library.sessions.last {
+                        Text(current.started.formatted()).font(.caption).foregroundStyle(.secondary)
+                        Text(current.summary)
+                    }
+                    Button("Start new session") { library.newSession() }.disabled(library.deleting)
+                    Text("Your queue and review progress carry over.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section {
+                    Text(library.lifetime.summary)
+                } header: { Text("Lifetime since 2.0") } footer: {
+                    Text("Only confirmed deletions count. Estimates sum available media resources. Actual space recovered depends on iCloud optimization and Recently Deleted. Unknown sizes are excluded.")
+                }
+                Section("Session history") {
+                    ForEach(Array(library.sessions.dropLast().reversed())) { session in
+                        VStack(alignment: .leading) {
+                            Text(session.started.formatted()).font(.caption).foregroundStyle(.secondary)
+                            Text(session.summary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Storage").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
         }
     }
 }

@@ -1,18 +1,18 @@
-# SwipeClean for iPhone
+# SwipeClean 2.0 for iPhone\n\nSwipeClean reviews your Apple Photos library with SwiftUI and PhotoKit on iOS 17 or later. Codemagic generates the Xcode project from the four root Swift files. Pushes to main use the existing PhotoSwpe integration and Com.Cusack.photoswipe signing configuration. App Store Connect manages automatic internal distribution to Personal Testing.
 
-A native SwiftUI app using Apple's PhotoKit framework. It reviews the actual Apple Photos library; it is not a web app or a simulated photo picker. No external packages, account, server, ads, or subscriptions are required by the app itself.
+## New in 2.0
 
-## Install from Xcode
+- Scroll the strip and tap any thumbnail to browse without a decision. Resume skips reviewed items. Videos autoplay muted with native playback controls.
+- Tap the grid to compare nearby photos or scan matches. Choose the best shots and tap Keep. Everything else stays untouched.
+- Choose a smart filter and tap Scan. Similar photos compares Vision feature prints against the previous 40 available images in date order. Exact duplicates requires matching SHA-256 hashes for every Photos resource. Large files starts at 50 MB.
+- One OCR scan fills Notes, Documents, Receipts, Whiteboards and All readable text. Vision labels and text patterns are approximate. Review results before making decisions. Scan results stay in memory until the library changes or the app closes. Scans skip unavailable cloud resources. Reading every local resource can take time.
+- Tap the chart for pending estimates, confirmed session and lifetime totals, and history. Sessions continue until you start another. Lifetime totals start with version 2.0. Estimates sum available resource bytes and exclude unknown sizes. They do not measure device space recovered.
 
-Requirements: a Mac with Xcode 16 or later, an iPhone running iOS 17 or later, and an Apple Account. The project is source code, not a signed IPA.
+## Validation
 
-1. Unzip the project and open `SwipeClean.xcodeproj` on your Mac.
-2. In Xcode, open Settings > Accounts and add your Apple Account.
-3. Select the SwipeClean project and then the SwipeClean target. Under Signing & Capabilities, enable Automatically manage signing, choose your Personal Team, and change `com.example.swipeclean` to a unique bundle identifier if needed (for example, `com.yourname.swipeclean`).
-4. Connect your unlocked iPhone by USB, trust the Mac if prompted, and select the iPhone as the run destination. Enable Developer Mode under Settings > Privacy & Security if iOS requests it; a restart may be necessary.
-5. Click Run (the play button). Open SwipeClean and grant Full Access to Photos to review the entire library. Limited Access works for only the items you grant.
+From the repository root run `swiftc -parse *.swift`, `python3 Tests/model.py` and `python3 Tests/workflow.py` with Swift, Python and PyYAML. Set BASE_REF to the branch base for workflow comparison. The model checks use extracted Swift methods, synthetic assets and simulated completion outcomes. The workflow check stubs signing.
 
-A free Apple Account can generally be used for personal development signing, but the app may need to be re-signed/reinstalled after the short provisioning period (typically seven days). TestFlight distribution requires an Apple Developer Program membership and App Store Connect setup. Neither signing nor distribution has been performed here.
+On iPhone, update over version 1 with pending decisions. Verify the queue and filters survive. Test video scrubbing without a swipe decision, comparison with unselected items, scan cancellation, limited access, an offline iCloud asset and a large video. Cancel an Apple deletion, then confirm one disposable item. Verify totals after relaunch and restore the item from Recently Deleted.
 
 ## Use
 

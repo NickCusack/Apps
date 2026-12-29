@@ -11,6 +11,7 @@ struct SwipeCleanApp: App {
                 .task { library.refreshAuthorization() }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { library.refreshAuthorization() }
+                    if phase == .background { library.flushWrites() }
                 }
         }
     }
