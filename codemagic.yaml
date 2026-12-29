@@ -96,6 +96,6 @@ workflows:
     publishing:
       app_store_connect:
         auth: integration
-        submit_to_testflight: true
-        beta_groups:
-          - Personal Testing
+        # Enable automatic distribution for Personal Testing in App Store Connect.
+        # Codemagic uploads the IPA without submitting for external beta review.
+        submit_to_testflight: false
