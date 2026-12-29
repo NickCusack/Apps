@@ -22,6 +22,9 @@ workflows:
       - name: Build IPA
         script: |
           xcode-project build-ipa --project "$XCODE_PROJECT" --scheme SwipeClean
+          - name: Extract source code
+        script: |
+          unzip -o SwipeClean-iPhone.zip
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
