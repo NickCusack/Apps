@@ -53,7 +53,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     @Published private(set) var deleting = false
     @Published var notice: String?
     @Published private(set) var lastDeletionCount: Int? = nil
-    @Published var filter: MediaFilter = .all { didSet { settingsChanged() } }
+    @Published var filter: MediaFilter = .all { didSet { settingsChanged(previous: oldValue) } }
     @Published var order: ReviewOrder = .newest { didSet { settingsChanged() } }
     @Published var year: Int? = nil { didSet { settingsChanged() } }
     @Published var month: Int? = nil { didSet { settingsChanged() } }
@@ -71,7 +71,9 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     private var results = [MediaFilter: ScanResult]()
     private var scanTask: Task<Void, Never>?
     private var loadTask: Task<Void, Never>?
-    private var loading = false
+    @Published private(set) var loading = false
+    @Published private(set) var scanCancelled = false
+    private var completed = Set<MediaFilter>()
     private var allAssets: [PHAsset] = []
     private var byID: [String: PHAsset] = [:]
     private var restoring = true
@@ -196,34 +198,52 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         scanTask?.cancel()
         scanTask = nil
         scanProgress = nil
+        scanCancelled = true
     }
 
     func scan() {
-        guard filter.needsScan, !loading, hasAccess else { return }
-        cancelScan()
+        guard filter.needsScan, loaded, !loading, hasAccess, scanTask == nil,
+              !completed.contains(filter) else { return }
         let kind = filter
         let assets = allAssets
+        scanCancelled = false
         scanProgress = 0
         scanNote = ""
         scanTask = Task { [weak self] in
-            let output = await LocalScan.run(assets, filter: kind) { [weak self] done in
-                if !Task.isCancelled { self?.scanProgress = Double(done) / Double(max(1, assets.count)) }
+            let output = await LocalScan.run(assets, filter: kind) { [weak self] done, partial in
+                guard let self, !Task.isCancelled else { return }
+                self.scanProgress = Double(done) / Double(max(1, assets.count))
+                self.publish(partial, kind: kind, finished: false)
             }
             guard let self, !Task.isCancelled else { return }
-            if MediaFilter.textFilters.contains(kind) {
-                for category in MediaFilter.textFilters {
-                    var subset = ScanResult()
-                    subset.matches = output.textMatches[category] ?? []
-                    subset.skipped = output.skipped
-                    self.results[category] = subset
-                }
-            } else {
-                self.results[kind] = output
-            }
-            self.sizes.merge(output.sizes) { _, new in new }
-            self.scanNote = "\(self.results[kind]?.matches.count ?? 0) matches · \(output.skipped) unavailable"
+            self.publish(output, kind: kind, finished: true)
             self.scanProgress = nil
-            self.rebuild(preserveShuffle: true)
+            self.scanTask = nil
+        }
+    }
+
+    // A single OCR pass populates every text category. Partial snapshots remain
+    // browsable after cancellation but never count as a completed scan.
+    private func publish(_ output: ScanResult, kind: MediaFilter, finished: Bool) {
+        let previousCount = results[filter]?.matches.count ?? 0
+        let categories = MediaFilter.textFilters.contains(kind) ? MediaFilter.textFilters : [kind]
+        for category in categories {
+            if category == kind && !MediaFilter.textFilters.contains(kind) {
+                results[category] = output
+            } else {
+                var subset = ScanResult()
+                subset.matches = output.textMatches[category] ?? []
+                subset.skipped = output.skipped
+                results[category] = subset
+            }
+            if finished { completed.insert(category) }
+        }
+        if finished {
+            sizes.merge(output.sizes) { _, new in new }
+            scanNote = "\(output.skipped) unavailable"
+        }
+        if finished || (results[filter]?.matches.count ?? 0) != previousCount {
+            rebuild(preserveShuffle: true, preserveSelection: true)
         }
     }
 
@@ -241,7 +261,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         authorization = status
         guard hasAccess else {
             queuedSizeTask?.cancel()
-            loadTask?.cancel(); loading = false; cancelScan(); results = [:]; sizes = [:]; unavailable = []
+            loadTask?.cancel(); loading = false; cancelScan(); completed.removeAll(); results = [:]; sizes = [:]; unavailable = []
             allAssets = []; byID = [:]; deck = []; cursor = 0; loaded = false
             return
         }
@@ -251,6 +271,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     private func reload() {
         loadTask?.cancel()
         cancelScan()
+        scanCancelled = false
         loading = true
         loadTask = Task { [weak self] in
             let snapshot = await Self.fetchLibrary()
@@ -306,6 +327,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         sizes = sizes.filter { byID[$0.key] != nil && old[$0.key]?.modificationDate == byID[$0.key]?.modificationDate }
         unavailable = []
         results = [:]
+        completed.removeAll()
         scanNote = ""
         // Do not discard decisions for inaccessible assets under limited access.
         if authorization == .authorized {
@@ -316,12 +338,18 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         loaded = true
         sizePendingItems()
         rebuild(preserveShuffle: true)
+        scan()
     }
 
-    private func settingsChanged() {
+    private func settingsChanged(previous: MediaFilter? = nil) {
         guard !restoring else { return }
-        cancelScan()
-        scanNote = results[filter].map { "\($0.matches.count) matches · \($0.skipped) unavailable" } ?? ""
+        if let previous, previous != filter {
+            let sharedOCR = MediaFilter.textFilters.contains(previous) && MediaFilter.textFilters.contains(filter)
+            if !sharedOCR { cancelScan() }
+            scanCancelled = false
+            scanNote = results[filter].map { "\($0.skipped) unavailable" } ?? ""
+            scan()
+        }
         rebuild(preserveShuffle: false)
         persist()
     }
@@ -331,7 +359,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         else { rebuild(preserveShuffle: false) }
     }
 
-    private func rebuild(preserveShuffle: Bool) {
+    private func rebuild(preserveShuffle: Bool, preserveSelection: Bool = false) {
         let calendar = Calendar.current
         let cutoff = calendar.date(byAdding: .day, value: -30, to: Date()) ?? Date()
         var albumIDs = Set<String>()
@@ -341,7 +369,9 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                 albumIDs.insert(asset.localIdentifier)
             }
         }
+        let smartMatches = filter.needsScan ? (results[filter]?.matches ?? []) : nil
         var matching = allAssets.filter { asset in
+            if let smartMatches, !smartMatches.contains(asset.localIdentifier) { return false }
             if let year {
                 guard let date = asset.creationDate, calendar.component(.year, from: date) == year else { return false }
             }
@@ -350,7 +380,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             }
             switch filter {
             case .bursts: return asset.burstIdentifier != nil
-            case .similar, .duplicates, .text, .large, .notes, .documents, .receipts, .boards: return results[filter]?.matches.contains(asset.localIdentifier) == true
+            case .similar, .duplicates, .text, .large, .notes, .documents, .receipts, .boards: return true
             case .all: return true
             case .photos: return asset.mediaType == .image
             case .videos: return asset.mediaType == .video
@@ -376,8 +406,9 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         let focus = preserveShuffle ? current?.localIdentifier : nil
         deck = matching
         updateCounts()
-        cursor = focus.flatMap { id in matching.firstIndex { $0.localIdentifier == id } } ?? 0
-        advance()
+        let retained = focus.flatMap { id in matching.firstIndex { $0.localIdentifier == id } }
+        cursor = retained ?? 0
+        if !preserveSelection || retained == nil { advance() }
     }
 
     private var selfieIDs: Set<String> = []

@@ -101,13 +101,18 @@ struct ContentView: View {
             if library.filter.needsScan {
                 HStack {
                     if let progress = library.scanProgress {
+                        Text("Scanning…")
                         ProgressView(value: progress)
                         Text(progress, format: .percent.precision(.fractionLength(0)))
                         Button("Cancel") { library.cancelScan() }
-                    } else {
-                        Text(library.scanNote.isEmpty ? "Analyze local media on this iPhone" : library.scanNote)
+                    } else if library.loading {
+                        ProgressView("Loading library…")
+                    } else if library.scanCancelled {
+                        Text("Scan stopped · Partial results")
                         Spacer()
-                        Button("Scan") { library.scan() }
+                        Button("Restart") { library.scan() }
+                    } else {
+                        Text("Scan complete · \(library.total) matches · \(library.scanNote)")
                     }
                 }.font(.caption)
             }
@@ -133,6 +138,18 @@ struct ContentView: View {
                         actionButton("Keep", icon: "checkmark", color: .green) { library.decide(.keep, assetID: asset.localIdentifier) }
                     }
                 }
+            } else if library.filter.needsScan && (library.scanProgress != nil || library.loading || library.scanCancelled) {
+                Spacer()
+                if library.scanCancelled {
+                    Text("Scan stopped").font(.headline)
+                } else {
+                    ProgressView()
+                    Text(library.total == 0 ? "Looking for matches…" : "Looking for more matches…")
+                        .font(.headline)
+                    Text("Photos will appear as they’re found.").foregroundStyle(.secondary)
+                }
+                if !library.deck.isEmpty { Filmstrip(library: library) }
+                Spacer()
             } else {
                 Spacer()
                 Image(systemName: library.total == 0 ? "photo.stack" : "checkmark.circle")
@@ -245,7 +262,7 @@ struct FilterView: View {
                 }
                 if library.filter.needsScan {
                     Section("On-device scan") {
-                        Text("Tap Scan after closing filters. Scans use locally available media across your library. Date filters narrow the results. Unavailable iCloud content may be skipped.")
+                        Text("Matches appear automatically as scanning progresses. Scans use locally available media across your library. Date filters narrow the results. Unavailable iCloud content may be skipped.")
                         switch library.filter {
                         case .similar: Text("Vision compares nearby shots in date order. Check suggested matches before deciding.")
                         case .text, .notes, .documents, .receipts, .boards: Text("One scan fills all text filters. Vision labels and text patterns suggest categories. Try All readable text for missed items.")
