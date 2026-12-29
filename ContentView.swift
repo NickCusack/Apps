@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showFilters = false
     @State private var showQueue = false
     @State private var confirmReset = false
+    @State private var inspectingPhoto = false
     @State private var drag: CGSize = .zero
     @State private var showStats = false
     @State private var showCompare = false
@@ -113,6 +114,10 @@ struct ContentView: View {
             if let asset = library.current {
                 photoCard(asset)
                     .id(asset.localIdentifier)
+                    .onChange(of: asset.localIdentifier, initial: true) { _, _ in
+                        inspectingPhoto = false
+                        drag = .zero
+                    }
                 Filmstrip(library: library)
                 if let choice = library.reviewed[asset.localIdentifier] {
                     HStack {
@@ -161,7 +166,12 @@ struct ContentView: View {
                         VideoPreview(asset: asset)
                     } else {
                         AssetImage(asset: asset, target: CGSize(width: min(1800, geo.size.width * 3),
-                                   height: min(2200, geo.size.height * 3)), mode: .fit)
+                                   height: min(2200, geo.size.height * 3)), mode: .fit,
+                                   onZoom: { active in
+                            guard library.current?.localIdentifier == asset.localIdentifier else { return }
+                            inspectingPhoto = active
+                            if active { drag = .zero }
+                        })
                     }
                     HStack {
                         if asset.isFavorite { Image(systemName: "heart.fill").foregroundStyle(.pink) }
@@ -192,13 +202,13 @@ struct ContentView: View {
                     if canSwipe(value.startLocation, asset, geo.size.height), abs(x) > max(75, geo.size.width * 0.22) {
                         library.decide(x > 0 ? .keep : .delete, assetID: asset.localIdentifier)
                     }
-                })
+                }, including: inspectingPhoto ? .subviews : .all)
 
         }.frame(minHeight: 110)
     }
 
     private func canSwipe(_ point: CGPoint, _ asset: PHAsset, _ height: CGFloat) -> Bool {
-        guard !library.deleting, library.reviewed[asset.localIdentifier] == nil else { return false }
+        guard !inspectingPhoto, !library.deleting, library.reviewed[asset.localIdentifier] == nil else { return false }
         // Leave the native video scrubber and volume controls to AVKit.
         return asset.mediaType != .video || (point.y > 54 && point.y < height - 110)
     }
@@ -360,6 +370,7 @@ struct AssetImage: View {
     let asset: PHAsset
     let target: CGSize
     let mode: ContentMode
+    var onZoom: ((Bool) -> Void)? = nil
     @State private var image: UIImage?
     @State private var failed = false
     @State private var request: PHImageRequestID?
@@ -368,7 +379,11 @@ struct AssetImage: View {
     var body: some View {
         ZStack {
             if let image {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: mode)
+                if let onZoom {
+                    ZoomPhoto(image: image, onZoom: onZoom)
+                } else {
+                    Image(uiImage: image).resizable().aspectRatio(contentMode: mode)
+                }
             } else if failed {
                 VStack(spacing: 5) {
                     Image(systemName: "icloud.slash")
@@ -466,8 +481,11 @@ private struct SizeLabel: View {
 private struct Filmstrip: View {
     @ObservedObject var library: LibraryModel
 
+    @State private var centered: Int?
+    private let thumbnailWidth: CGFloat = 39
+
     var body: some View {
-        ScrollViewReader { proxy in
+        GeometryReader { geometry in
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 4) {
                     ForEach(library.deck.indices, id: \.self) { index in
@@ -476,7 +494,7 @@ private struct Filmstrip: View {
                         Button { library.browse(index) } label: {
                             AssetImage(asset: item, target: CGSize(width: 120, height: 150), mode: .fill)
                                 .id(item.localIdentifier)
-                                .frame(width: 39, height: 50)
+                                .frame(width: thumbnailWidth, height: 50)
                                 .clipShape(RoundedRectangle(cornerRadius: 6))
                                 .overlay {
                                     if selected {
@@ -493,11 +511,26 @@ private struct Filmstrip: View {
                         .accessibilityLabel("Browse item \(index + 1)")
                     }
                 }
-            }.scrollIndicators(.hidden).frame(height: 52)
-            .onChange(of: library.cursor, initial: true) { _, index in
-                proxy.scrollTo(min(index, library.deck.count - 1), anchor: .center)
+                .scrollTargetLayout()
             }
-        }
+            // A one-thumbnail alignment area lets even the first and last items center.
+            .contentMargins(.horizontal, max(0, (geometry.size.width - thumbnailWidth) / 2), for: .scrollContent)
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+            .scrollPosition(id: $centered, anchor: .center)
+            .onChange(of: centered) { _, index in
+                // Never turn the end-of-review sentinel into a new selection on layout.
+                guard library.current != nil, let index, index != library.cursor else { return }
+                library.browse(index)
+            }
+            .onChange(of: library.cursor, initial: true) { _, index in
+                // Tap, swipe or undo can move the cursor independently of scrolling.
+                // Avoid writing back during a drag, which would interrupt momentum.
+                guard !library.deck.isEmpty else { return }
+                let target = min(index, library.deck.count - 1)
+                if centered != target { centered = target }
+            }
+        }.frame(height: 52)
     }
 }
 
@@ -589,6 +622,84 @@ private struct StatsView: View {
             }
             .navigationTitle("Storage").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+/// Keep the native pinch focal point and pan bounds inside the review card.
+private struct ZoomPhoto: UIViewRepresentable {
+    let image: UIImage
+    let onZoom: (Bool) -> Void
+
+    func makeUIView(context: Context) -> PhotoScrollView {
+        PhotoScrollView(frame: .zero)
+    }
+
+    func updateUIView(_ view: PhotoScrollView, context: Context) {
+        view.onZoom = onZoom
+        if view.photo.image !== image {
+            view.photo.image = image
+            view.setNeedsLayout()
+        }
+    }
+
+    final class PhotoScrollView: UIScrollView, UIScrollViewDelegate {
+        let photo = UIImageView()
+        var onZoom: ((Bool) -> Void)?
+        private var viewport = CGSize.zero
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delegate = self
+            maximumZoomScale = 5
+            showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
+            contentInsetAdjustmentBehavior = .never
+            photo.contentMode = .scaleAspectFit
+            addSubview(photo)
+            // Leave one-finger review swipes to SwiftUI until magnified.
+            panGestureRecognizer.minimumNumberOfTouches = 2
+        }
+
+        required init?(coder: NSCoder) { fatalError("Programmatic view only") }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let size = photo.image?.size, size.width > 0, size.height > 0,
+                  bounds.width > 0, bounds.height > 0 else { return }
+            if viewport != bounds.size {
+                viewport = bounds.size
+                setZoomScale(1, animated: false)
+            }
+            if zoomScale == 1 && !isZooming {
+                let fit = min(bounds.width / size.width, bounds.height / size.height)
+                let fitted = CGSize(width: size.width * fit, height: size.height * fit)
+                if photo.bounds.size != fitted {
+                    photo.frame = CGRect(origin: .zero, size: fitted)
+                    contentSize = fitted
+                }
+            }
+            centerPhoto()
+        }
+
+        private func centerPhoto() {
+            photo.center = CGPoint(x: max(bounds.width, photo.frame.width) / 2,
+                                   y: max(bounds.height, photo.frame.height) / 2)
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+
+        func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+            onZoom?(true)
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerPhoto()
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            panGestureRecognizer.minimumNumberOfTouches = scale > 1 ? 1 : 2
+            onZoom?(scale > 1)
         }
     }
 }
