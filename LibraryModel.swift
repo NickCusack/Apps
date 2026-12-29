@@ -10,6 +10,11 @@ struct Decision: Codable, Identifiable {
 }
 
 enum MediaFilter: String, CaseIterable, Identifiable, Codable {
+    case similar = "Similar photos", duplicates = "Exact duplicates", bursts = "Bursts"
+    case text = "All readable text", large = "Large files"
+    case notes = "Notes", documents = "Documents", receipts = "Receipts", boards = "Whiteboards"
+    static let textFilters: [Self] = [.text, .notes, .documents, .receipts, .boards]
+    var needsScan: Bool { Self.textFilters.contains(self) || [.similar, .duplicates, .large].contains(self) }
     case all = "All media", photos = "Photos", videos = "Videos", screenshots = "Screenshots"
     case recordings = "Screen recordings", selfies = "Selfies", live = "Live Photos"
     case favorites = "Favourites", recent = "Last 30 days", album = "Album"
@@ -27,6 +32,7 @@ struct AlbumInfo: Identifiable {
 }
 
 private struct SavedState: Codable {
+    var sessions: [Session]? = nil
     var history: [Decision] = []
     var filter: MediaFilter = .all
     var order: ReviewOrder = .newest
@@ -53,22 +59,50 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     @Published var month: Int? = nil { didSet { settingsChanged() } }
     @Published var albumID: String? = nil { didSet { settingsChanged() } }
 
+    @Published private(set) var sessions = [Session()]
+    @Published private(set) var sizes = [String: Int64]()
+    @Published private(set) var unavailable = Set<String>()
+    @Published private(set) var scanProgress: Double?
+    @Published private(set) var scanNote = ""
+    @Published private(set) var reviewedInDeck = 0
+    @Published private(set) var pendingIDs = [String]()
+    @Published private(set) var pendingBytes: Int64 = 0
+    private var pending = Set<String>()
+    private var results = [MediaFilter: ScanResult]()
+    private var scanTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var loading = false
     private var allAssets: [PHAsset] = []
     private var byID: [String: PHAsset] = [:]
     private var restoring = true
     private var loaded = false
     private let stateURL: URL
+    private let writer = DispatchQueue(label: "SwipeClean.review.writer", qos: .userInitiated)
+    private var queuedSizeTask: Task<Void, Never>?
+
+    private func sizePendingItems() {
+        guard queuedSizeTask == nil else { return }
+        queuedSizeTask = Task { [weak self] in
+            guard let self else { return }
+            await self.measureQueue()
+            self.queuedSizeTask = nil
+        }
+    }
+
+    func flushWrites() { writer.sync {} }
 
     override init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateURL = base.appendingPathComponent("SwipeClean", isDirectory: true).appendingPathComponent("review.json")
         super.init()
         if let data = try? Data(contentsOf: stateURL), let saved = try? JSONDecoder().decode(SavedState.self, from: data) {
+            if let previous = saved.sessions, !previous.isEmpty { sessions = previous }
             history = saved.history
             reviewed = Dictionary(saved.history.map { ($0.id, $0.choice) }, uniquingKeysWith: { _, latest in latest })
             filter = saved.filter; order = saved.order; year = saved.year; month = saved.month; albumID = saved.albumID
         }
         restoring = false
+        updateCounts()
         PHPhotoLibrary.shared().register(self)
     }
 
@@ -83,11 +117,116 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
 
     var hasAccess: Bool { authorization == .authorized || authorization == .limited }
     var current: PHAsset? { cursor < deck.count ? deck[cursor] : nil }
-    var pendingIDs: [String] { history.filter { $0.choice == .delete }.map(\.id) }
+
     var pendingAssets: [PHAsset] { pendingIDs.compactMap { byID[$0] } }
     var deletableAssets: [PHAsset] { pendingAssets.filter { $0.canPerform(.delete) } }
-    var keptCount: Int { reviewed.values.filter { $0 == .keep }.count }
-    var reviewedInDeck: Int { deck.reduce(0) { $0 + (reviewed[$1.localIdentifier] == nil ? 0 : 1) } }
+    var keptCount: Int { reviewed.count - pendingIDs.count }
+    var lifetime: Session {
+        sessions.reduce(into: Session()) { total, session in
+            total.count += session.count
+            total.bytes += session.bytes
+            total.unknown += session.unknown
+        }
+    }
+
+    func newSession() {
+        guard !deleting else { return }
+        sessions.append(Session())
+        persist()
+    }
+
+    private func updateCounts() {
+        pendingIDs = history.filter { $0.choice == .delete }.map(\.id)
+        pending = Set(pendingIDs)
+        pendingBytes = pending.reduce(Int64(0)) { $0 + (sizes[$1] ?? 0) }
+        reviewedInDeck = deck.reduce(0) { $0 + (reviewed[$1.localIdentifier] == nil ? 0 : 1) }
+    }
+
+    func readSize(_ asset: PHAsset) async {
+        let id = asset.localIdentifier
+        guard sizes[id] == nil, !unavailable.contains(id) else { return }
+        let measurement = await measure(asset)
+        guard !Task.isCancelled, byID[id] === asset, sizes[id] == nil else { return }
+        if let measurement {
+            sizes[id] = measurement.bytes
+            if pending.contains(id) { pendingBytes += measurement.bytes }
+        } else { unavailable.insert(id) }
+    }
+
+    func measureQueue() async {
+        while !Task.isCancelled {
+            let batch = pendingAssets.filter { sizes[$0.localIdentifier] == nil && !unavailable.contains($0.localIdentifier) }
+            if batch.isEmpty { break }
+            for asset in batch {
+                if Task.isCancelled { return }
+                if pending.contains(asset.localIdentifier) { await readSize(asset) }
+            }
+        }
+    }
+
+    func browse(_ index: Int) {
+        guard deck.indices.contains(index), !deleting else { return }
+        cursor = index
+    }
+
+    var comparison: [PHAsset] {
+        guard let current else { return [] }
+        let id = current.localIdentifier
+        let related = results[filter]?.peers ?? results[.similar]?.peers ?? [:]
+        if let neighbors = related[id], let first = neighbors.first {
+            let group = Set([id, first] + neighbors + (related[first] ?? []))
+            return deck.filter { group.contains($0.localIdentifier) }
+        }
+        if let burst = current.burstIdentifier { return deck.filter { $0.burstIdentifier == burst } }
+        return Array(deck[max(0, cursor - 5)..<min(deck.count, cursor + 7)])
+    }
+
+    func keepSelected(_ ids: Set<String>) {
+        guard !deleting else { return }
+        for asset in deck where ids.contains(asset.localIdentifier) && reviewed[asset.localIdentifier] == nil {
+            history.append(Decision(id: asset.localIdentifier, choice: .keep))
+            reviewed[asset.localIdentifier] = .keep
+            reviewedInDeck += 1
+        }
+        advance()
+        persist()
+    }
+
+    func cancelScan() {
+        scanTask?.cancel()
+        scanTask = nil
+        scanProgress = nil
+    }
+
+    func scan() {
+        guard filter.needsScan, !loading, hasAccess else { return }
+        cancelScan()
+        let kind = filter
+        let assets = allAssets
+        scanProgress = 0
+        scanNote = ""
+        scanTask = Task { [weak self] in
+            let output = await LocalScan.run(assets, filter: kind) { [weak self] done in
+                if !Task.isCancelled { self?.scanProgress = Double(done) / Double(max(1, assets.count)) }
+            }
+            guard let self, !Task.isCancelled else { return }
+            if MediaFilter.textFilters.contains(kind) {
+                for category in MediaFilter.textFilters {
+                    var subset = ScanResult()
+                    subset.matches = output.textMatches[category] ?? []
+                    subset.skipped = output.skipped
+                    self.results[category] = subset
+                }
+            } else {
+                self.results[kind] = output
+            }
+            self.sizes.merge(output.sizes) { _, new in new }
+            self.scanNote = "\(self.results[kind]?.matches.count ?? 0) matches · \(output.skipped) unavailable"
+            self.scanProgress = nil
+            self.rebuild(preserveShuffle: true)
+        }
+    }
+
     var total: Int { deck.count }
 
     func requestAccess() {
@@ -101,6 +240,8 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         let changed = authorization != status
         authorization = status
         guard hasAccess else {
+            queuedSizeTask?.cancel()
+            loadTask?.cancel(); loading = false; cancelScan(); results = [:]; sizes = [:]; unavailable = []
             allAssets = []; byID = [:]; deck = []; cursor = 0; loaded = false
             return
         }
@@ -108,30 +249,64 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     }
 
     private func reload() {
+        loadTask?.cancel()
+        cancelScan()
+        loading = true
+        loadTask = Task { [weak self] in
+            let snapshot = await Self.fetchLibrary()
+            guard let self, !Task.isCancelled else { return }
+            self.loading = false
+            self.apply(snapshot)
+        }
+    }
+
+    private struct Snapshot {
+        var assets: [PHAsset] = []
+        var selfies = Set<String>()
+        var albums: [AlbumInfo] = []
+        var years: [Int] = []
+    }
+
+    nonisolated private static func fetchLibrary() async -> Snapshot {
         let options = PHFetchOptions()
+        options.includeAllBurstAssets = true
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let result = PHAsset.fetchAssets(with: options)
         var assets: [PHAsset] = []
         result.enumerateObjects { asset, _, _ in
             if asset.mediaType == .image || asset.mediaType == .video { assets.append(asset) }
         }
-        allAssets = assets
-        byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.localIdentifier, $0) })
+        var snapshot = Snapshot(assets: assets)
         let calendar = Calendar.current
-        years = Array(Set(assets.compactMap { $0.creationDate.map { calendar.component(.year, from: $0) } })).sorted(by: >)
+        snapshot.years = Array(Set(assets.compactMap { $0.creationDate.map { calendar.component(.year, from: $0) } })).sorted(by: >)
         let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
         var found: [AlbumInfo] = []
         collections.enumerateObjects { collection, _, _ in
             found.append(AlbumInfo(id: collection.localIdentifier, name: collection.localizedTitle ?? "Untitled album"))
         }
-        selfieIDs = []
+
         let selfieCollections = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumSelfPortraits, options: nil)
         selfieCollections.enumerateObjects { collection, _, _ in
             PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in
-                self.selfieIDs.insert(asset.localIdentifier)
+                snapshot.selfies.insert(asset.localIdentifier)
             }
         }
-        albums = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        snapshot.albums = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return snapshot
+    }
+
+    private func apply(_ snapshot: Snapshot) {
+        guard !deleting else { return }
+        let old = byID
+        allAssets = snapshot.assets
+        years = snapshot.years
+        albums = snapshot.albums
+        selfieIDs = snapshot.selfies
+        byID = Dictionary(uniqueKeysWithValues: allAssets.map { ($0.localIdentifier, $0) })
+        sizes = sizes.filter { byID[$0.key] != nil && old[$0.key]?.modificationDate == byID[$0.key]?.modificationDate }
+        unavailable = []
+        results = [:]
+        scanNote = ""
         // Do not discard decisions for inaccessible assets under limited access.
         if authorization == .authorized {
             history.removeAll { byID[$0.id] == nil }
@@ -139,11 +314,14 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             persist()
         }
         loaded = true
+        sizePendingItems()
         rebuild(preserveShuffle: true)
     }
 
     private func settingsChanged() {
         guard !restoring else { return }
+        cancelScan()
+        scanNote = results[filter].map { "\($0.matches.count) matches · \($0.skipped) unavailable" } ?? ""
         rebuild(preserveShuffle: false)
         persist()
     }
@@ -171,6 +349,8 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                 guard let date = asset.creationDate, calendar.component(.month, from: date) == month else { return false }
             }
             switch filter {
+            case .bursts: return asset.burstIdentifier != nil
+            case .similar, .duplicates, .text, .large, .notes, .documents, .receipts, .boards: return results[filter]?.matches.contains(asset.localIdentifier) == true
             case .all: return true
             case .photos: return asset.mediaType == .image
             case .videos: return asset.mediaType == .video
@@ -193,21 +373,37 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                 matching = deck.compactMap { newByID[$0.localIdentifier] } + matching.filter { !oldIDs.contains($0.localIdentifier) }.shuffled()
             } else { matching.shuffle() }
         }
+        let focus = preserveShuffle ? current?.localIdentifier : nil
         deck = matching
-        cursor = 0
+        updateCounts()
+        cursor = focus.flatMap { id in matching.firstIndex { $0.localIdentifier == id } } ?? 0
         advance()
     }
 
     private var selfieIDs: Set<String> = []
 
+    func resumeReview() { advance() }
+
     private func advance() {
-        while cursor < deck.count && reviewed[deck[cursor].localIdentifier] != nil { cursor += 1 }
+        var next = cursor
+        while next < deck.count && reviewed[deck[next].localIdentifier] != nil { next += 1 }
+        if next == deck.count && reviewedInDeck < deck.count {
+            next = deck.firstIndex { reviewed[$0.localIdentifier] == nil } ?? deck.count
+        }
+        cursor = next
     }
 
     func decide(_ choice: Choice, assetID: String) {
         guard !deleting, current?.localIdentifier == assetID, reviewed[assetID] == nil else { return }
         history.append(Decision(id: assetID, choice: choice))
         reviewed[assetID] = choice
+        reviewedInDeck += 1
+        if choice == .delete {
+            pendingIDs.append(assetID)
+            pending.insert(assetID)
+            pendingBytes += sizes[assetID] ?? 0
+            if sizes[assetID] == nil { sizePendingItems() }
+        }
         advance()
         persist()
     }
@@ -226,7 +422,8 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         guard !deleting else { return }
         history.removeAll { $0.id == id }
         reviewed.removeValue(forKey: id)
-        if let index = deck.firstIndex(where: { $0.localIdentifier == id }) { cursor = min(cursor, index) }
+        updateCounts()
+        if let index = deck.firstIndex(where: { $0.localIdentifier == id }) { cursor = index }
         advance()
         persist()
     }
@@ -235,6 +432,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         guard !deleting else { return }
         history.removeAll { $0.choice == .keep }
         reviewed = Dictionary(history.map { ($0.id, $0.choice) }, uniquingKeysWith: { _, latest in latest })
+        updateCounts()
         cursor = 0; advance(); persist()
     }
 
@@ -242,6 +440,7 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         guard !deleting else { return }
         history.removeAll { $0.choice == .delete }
         reviewed = Dictionary(history.map { ($0.id, $0.choice) }, uniquingKeysWith: { _, latest in latest })
+        updateCounts()
         cursor = 0; advance(); persist()
     }
 
@@ -268,6 +467,9 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
                 if success {
                     self.history.removeAll { deletingIDs.contains($0.id) }
                     self.reviewed = Dictionary(self.history.map { ($0.id, $0.choice) }, uniquingKeysWith: { _, latest in latest })
+                    self.sessions[self.sessions.count - 1].record(deletingIDs.map { self.sizes[$0] })
+                    self.deck.removeAll { deletingIDs.contains($0.localIdentifier) }
+                    self.updateCounts()
                     self.lastDeletionCount = deletingIDs.count
                     self.persist()
                     self.reload()
@@ -281,10 +483,15 @@ final class LibraryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
 
     private func persist() {
         guard !restoring else { return }
-        let saved = SavedState(history: history, filter: filter, order: order, year: year, month: month, albumID: albumID)
-        do {
-            try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(saved).write(to: stateURL, options: .atomic)
-        } catch { notice = "Could not save review progress: \(error.localizedDescription)" }
+        let saved = SavedState(sessions: sessions, history: history, filter: filter, order: order, year: year, month: month, albumID: albumID)
+        let url = stateURL
+        writer.async { [weak self] in
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+            } catch {
+                Task { @MainActor in self?.notice = "Could not save review progress: \(error.localizedDescription)" }
+            }
+        }
     }
 }

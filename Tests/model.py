@@ -1,0 +1,68 @@
+"""Run from the repository root. Exercise Swift model methods with fake assets and PhotoKit outcomes."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import subprocess
+s=Path('LibraryModel.swift').read_text()
+i=Path('Insights.swift').read_text()
+def part(a,b):return s[s.index(a):s.index(b,s.index(a))]
+t='import Foundation\n'+i[i.index('struct Session'):i.index('// Stream')]+part('// Decisions','@MainActor')+i[i.index('struct ScanResult'):i.index('enum LocalScan')]+i[i.index('func textCategories'):]
+t+='''
+class PHAsset {
+ let localIdentifier: String
+ var burstIdentifier: String?
+ init(_ id:String){localIdentifier=id}
+}
+class TestModel {
+ var history=[Decision]()
+ var deck=(0..<50000).map { PHAsset(String($0)) }
+ var reviewed=[String:Choice]()
+ var cursor=0
+ var deleting=false
+ var pendingIDs=[String]()
+ var pending=Set<String>()
+ var pendingBytes:Int64=0
+ var reviewedInDeck=0
+ var sizes:[String:Int64]=["49999":25000000]
+ var sessions=[Session()]
+ var filter=MediaFilter.all
+ var results=[MediaFilter:ScanResult]()
+ func persist(){}
+ func sizePendingItems(){}
+'''
+t+=part('    var current:', '    var pendingAssets:')+part('    var keptCount:', '    func readSize')+part('    func browse','    func cancelScan')+part('    func resumeReview','    func deleteQueued')
+t+='func complete(_ success: Bool,_ deletingIDs:Set<String>) { if success {\n'+part('                    self.history.removeAll { deletingIDs','                    self.lastDeletionCount')+'}}}\n'
+t+='''
+let legacy = #"{"history":[{"id":"old","choice":"delete"}],"filter":"Live Photos","order":"Shuffle","year":2026,"month":3}"#
+private let state = try JSONDecoder().decode(SavedState.self,from:Data(legacy.utf8))
+assert(state.sessions == nil && state.history.first?.id == "old" && state.order == .shuffle && state.month==3)
+let m=TestModel()
+m.browse(49999)
+assert(m.history.isEmpty)
+m.decide(.delete,assetID:"49999")
+assert(m.cursor==0 && m.pendingBytes==25000000)
+m.undo()
+assert(m.pendingBytes==0 && m.pendingIDs.isEmpty && m.cursor==49999)
+m.decide(.delete,assetID:"49999")
+m.keepSelected(["0","1","49999"])
+assert(m.cursor==2 && m.keptCount==2 && m.reviewedInDeck==3)
+m.complete(false,["49999"])
+assert(m.pendingBytes==25000000 && m.lifetime.count==0)
+m.complete(true,["49999"])
+assert(m.pendingBytes==0 && m.lifetime.count==1 && m.lifetime.bytes==25000000)
+m.newSession()
+assert(m.sessions.last!.count==0 && m.lifetime.count==1)
+m.sessions[1].record([nil,1000000000])
+let decoded = try JSONDecoder().decode([Session].self,from:JSONEncoder().encode(m.sessions))
+assert(decoded.count==2 && m.lifetime.unknown==1 && m.lifetime.bytes==1025000000)
+print("50k deck, legacy migration, browse, compare, wrap, undo, deletion outcomes, session and lifetime checks passed")
+'''
+t += """
+assert(textCategories(["total 10.00"], labels: []).contains(.receipts))
+assert(textCategories(["meeting notes"], labels: ["whiteboard"]).contains(.boards))
+assert(textCategories(["todo"], labels: []).contains(.notes))
+assert(textCategories(["report"], labels: ["document"]).contains(.documents))
+"""
+with TemporaryDirectory() as work:
+    source = Path(work, 'model.swift')
+    source.write_text(t)
+    subprocess.run(['swift', '-module-cache-path', work, str(source)], check=True)
